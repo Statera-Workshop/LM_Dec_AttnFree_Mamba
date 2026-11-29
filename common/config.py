@@ -115,6 +115,11 @@ SEEDS.update({"lm07longs2": 2})
 # size (only models whose builder reads MODEL). Results go to runs/<name>@<scale>/.
 SCALES = {"m": dict(dim=768, depth=12, heads=12, dim_head=64),     # about 85M parameters
           "l": dict(dim=1024, depth=16, heads=16, dim_head=64)}    # about 200M parameters
+ENWIK9 = dict(total_bytes=1_000_000_000, train_bytes=990_000_000, valid_bytes=5_000_000, test_bytes=5_000_000,
+              url="http://mattmahoney.net/dc/enwik9.zip")
 LM02_VARIANTS = {"lm02long": LM02_LONG,
+                 "lm09": dict(tokens=1_000_000_000, max_hours=14.0, eval_every=2000),       # enwik9, 1B tokens
+                 "lm09x3": dict(tokens=3_000_000_000, max_hours=40.0, eval_every=5000),     # enwik9, 3B tokens
+                 "lm09x5": dict(tokens=5_000_000_000, max_hours=60.0, eval_every=5000),     # enwik9, 5B tokens
                  "lm02x5": dict(tokens=5_000_000_000, max_hours=60.0, eval_every=5000),   # 5B tokens
                  "lm02s2": dict(seed_offset=2), "lm02s3": dict(seed_offset=3)}           # 200M, other seeds

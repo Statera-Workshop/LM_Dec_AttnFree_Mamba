@@ -16,7 +16,7 @@ import urllib.request
 import numpy as np
 import torch
 
-from common.config import DATA_DIR, ENWIK8, LM05, VOCAB
+from common.config import DATA_DIR, ENWIK8, ENWIK9, LM05, VOCAB
 
 ENWIK8_SHA256 = "2b49720ec4d78c3c9fabaee6e4179a5e997302b3a70029f30f2d582218c024a8"
 
@@ -403,3 +403,38 @@ def check_sensor(length=2048):
     assert int(x.min()) >= 0 and int(x.max()) <= 255
     spread = float(x.float().std())
     return [f"sensor task L={length}: values in 0..255, std {spread:.1f} (signal varies)"]
+
+
+
+# --------------------------------------------------------------------------- enwik9 (2026-11-30)
+# enwik8 (90 MB train) is too small for 1B+ token runs of larger models: 5B tokens = 55 epochs and the test loss
+# rises (memorisation). enwik9 = first 1e9 bytes of the same Wikipedia dump: 990 MB train, 5 MB valid, 5 MB test.
+
+def load_enwik9():
+    npy = DATA_DIR / "enwik9.npy"
+    if not npy.exists():
+        zp = DATA_DIR / "enwik9.zip"
+        if not zp.exists():
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            print(f"downloading {ENWIK9['url']} (about 320 MB) ...", flush=True)
+            urllib.request.urlretrieve(ENWIK9["url"], zp)
+        with zipfile.ZipFile(zp) as z:
+            raw = z.read("enwik9")
+        np.save(npy, np.frombuffer(raw, dtype=np.uint8))
+        del raw
+    data = np.load(npy, mmap_mode="r")
+    a = ENWIK9["train_bytes"]
+    b = a + ENWIK9["valid_bytes"]
+    c = b + ENWIK9["test_bytes"]
+    return dict(train=torch.from_numpy(np.array(data[:a])), valid=torch.from_numpy(np.array(data[a:b])),
+                test=torch.from_numpy(np.array(data[b:c])))
+
+
+def check_enwik9(splits):
+    lines = []
+    for k in ("train", "valid", "test"):
+        n, got = ENWIK9[f"{k}_bytes"], splits[k].numel()
+        lines.append(f"enwik9 {k:5s} bytes {got:>13,d} expected {n:>13,d} {'OK' if got == n else 'MISMATCH'}")
+        if got != n:
+            raise RuntimeError("\n".join(lines))
+    return lines

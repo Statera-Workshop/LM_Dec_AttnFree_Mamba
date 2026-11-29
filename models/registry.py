@@ -717,6 +717,103 @@ class HybridStack(LM):
         return self.head(self.norm(h))
 
 
+# --------------------------------------------------------------------------- phase 12 (2026-11-30): lucidrains tier 1
+class PadMultiple(LM):
+    """Right-pad the input to a multiple of `m` (bucketed attention needs it) and cut the logits back; the inner
+    model may return (logits, aux) tuples."""
+
+    def __init__(self, inner, m):
+        super().__init__()
+        self.inner, self.m = inner, m
+
+    def forward(self, x):
+        n = x.shape[1]
+        pad = (-n) % self.m
+        if pad:
+            x = F.pad(x, (0, pad))
+        out = self.inner(x)
+        out = out[0] if isinstance(out, tuple) else out
+        return out[:, :n]
+
+
+def build_hrm(max_len):
+    from HRM import HRM
+    d = MODEL["dim"]
+    net = dict(dim=d, depth=MODEL["depth"] // 2, heads=MODEL["heads"], attn_dim_head=MODEL["dim_head"])
+    return PadMultiple(HRM(networks=[net, net], dim=d, num_tokens=VOCAB, reasoning_steps=2, causal=True), 1)
+
+
+def build_reformer(max_len):
+    from reformer_pytorch import ReformerLM
+    return PadMultiple(ReformerLM(num_tokens=VOCAB, dim=MODEL["dim"], depth=MODEL["depth"], max_seq_len=max(max_len, 8192),
+                                  heads=MODEL["heads"], dim_head=MODEL["dim_head"], bucket_size=64, causal=True), 128)
+
+
+def build_routing(max_len):
+    from routing_transformer import RoutingTransformerLM
+    return PadMultiple(RoutingTransformerLM(num_tokens=VOCAB, dim=MODEL["dim"], depth=MODEL["depth"],
+                                            max_seq_len=max(max_len, 8192), heads=MODEL["heads"],
+                                            dim_head=MODEL["dim_head"], window_size=64, causal=True), 64)
+
+
+def build_sinkhorn(max_len):
+    from sinkhorn_transformer import SinkhornTransformerLM
+    return PadMultiple(SinkhornTransformerLM(num_tokens=VOCAB, dim=MODEL["dim"], depth=MODEL["depth"],
+                                             max_seq_len=max(max_len, 8192), heads=MODEL["heads"],
+                                             dim_head=MODEL["dim_head"], bucket_size=64, causal=True), 64)
+
+
+def build_linattn(max_len):
+    from linear_attention_transformer import LinearAttentionTransformerLM
+    return PadMultiple(LinearAttentionTransformerLM(num_tokens=VOCAB, dim=MODEL["dim"], depth=MODEL["depth"],
+                                                    max_seq_len=max(max_len, 8192), heads=MODEL["heads"],
+                                                    dim_head=MODEL["dim_head"], causal=True), 1)
+
+
+def build_pause(max_len):
+    from pause_transformer import PauseTransformer
+    return PadMultiple(PauseTransformer(num_tokens=VOCAB, dim=MODEL["dim"], depth=MODEL["depth"],
+                                        dim_head=MODEL["dim_head"], heads=MODEL["heads"], max_pause_length=2), 1)
+
+
+class MoELM(LM):
+    """Causal decoder written here (pre-norm, SDPA attention, learned positions) whose feed-forward layers are a
+    mixture of experts from a lucidrains package. Auxiliary balance losses are not added."""
+
+    def __init__(self, kind, max_len):
+        super().__init__()
+        d, H = MODEL["dim"], MODEL["heads"]
+        self.H = H
+        self.emb = nn.Embedding(VOCAB, d)
+        self.pos = nn.Embedding(max(max_len, 8192), d)
+        self.layers = nn.ModuleList()
+        for _ in range(MODEL["depth"]):
+            if kind == "st_moe":
+                from st_moe_pytorch import MoE
+                ff = MoE(dim=d, num_experts=8, gating_top_n=2)
+            elif kind == "peer":
+                from PEER_pytorch import PEER
+                ff = PEER(dim=d, heads=4, num_experts=64 * 64, num_experts_per_head=16)
+            else:
+                from mixture_of_experts import MoE
+                ff = MoE(dim=d, num_experts=8, hidden_dim=4 * d)
+            self.layers.append(nn.ModuleList([nn.LayerNorm(d), nn.Linear(d, 3 * d, bias=False),
+                                              nn.Linear(d, d, bias=False), nn.LayerNorm(d), ff]))
+        self.norm = nn.LayerNorm(d)
+        self.head = nn.Linear(d, VOCAB, bias=False)
+
+    def forward(self, x):
+        B, N = x.shape
+        h = self.emb(x) + self.pos(torch.arange(N, device=x.device))
+        for n1, qkv, proj, n2, ff in self.layers:
+            q, k, v = qkv(n1(h)).view(B, N, 3, self.H, -1).permute(2, 0, 3, 1, 4)
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            h = h + proj(a.transpose(1, 2).reshape(B, N, -1))
+            y = ff(n2(h))
+            h = h + (y[0] if isinstance(y, tuple) else y)
+        return self.head(self.norm(h))
+
+
 # --------------------------------------------------------------------------- registry
 
 LUCID = "lucidrains/{} (MIT)"
@@ -1030,6 +1127,42 @@ REGISTRY = {
         build=lambda max_len: HybridStack("LLLGGG", 64), repo="(new) hybrid: GRU + local/global attention stack",
         category="Long", model="HybridMix_LocalGlobal_W64", upstream=LUCID.format("x-transformers") + ", pip 2.31.7 + torch.nn", probe_max=8192, phase=11, role="mixed hybrid memory",
         unified=["hyb_mix with window 64: GRU, 3 window-64 RoPE layers, 3 global NoPE layers"]),
+    "hrm": dict(
+        build=build_hrm, repo="(new) lucidrains/HRM", category="Long", model="HRM",
+        upstream=LUCID.format("HRM"), probe_max=8192, phase=12, role="standardisation",
+        unified=["Hierarchical Reasoning Model: two x-transformers networks of 3 layers, 2 reasoning steps, causal"]),
+    "reformer": dict(
+        build=build_reformer, repo="(new) lucidrains/reformer-pytorch", category="Attention", model="Reformer",
+        upstream=LUCID.format("reformer-pytorch"), probe_max=8192, phase=12, role="standardisation",
+        unified=["LSH attention, bucket 64, causal; input padded to a multiple of 128"]),
+    "routing": dict(
+        build=build_routing, repo="(new) lucidrains/routing-transformer", category="Attention", model="RoutingTransformer",
+        upstream=LUCID.format("routing-transformer"), probe_max=8192, phase=12, role="standardisation",
+        unified=["k-means routing attention, window 64, causal; padded to a multiple of 64; aux loss not added"]),
+    "sinkhorn": dict(
+        build=build_sinkhorn, repo="(new) lucidrains/sinkhorn-transformer", category="Attention", model="SinkhornTransformer",
+        upstream=LUCID.format("sinkhorn-transformer"), probe_max=8192, phase=12, role="standardisation",
+        unified=["Sinkhorn sorted block attention, bucket 64, causal; padded to a multiple of 64"]),
+    "linattn": dict(
+        build=build_linattn, repo="(new) lucidrains/linear-attention-transformer", category="Attention", model="LinearAttentionTransformer",
+        upstream=LUCID.format("linear-attention-transformer"), probe_max=8192, phase=12, role="standardisation",
+        unified=["linear attention, causal"]),
+    "pause": dict(
+        build=build_pause, repo="(new) lucidrains/pause-transformer", category="Training", model="PauseTransformer",
+        upstream=LUCID.format("pause-transformer"), probe_max=8192, phase=12, role="standardisation",
+        unified=["pause tokens (max 2) between positions"]),
+    "st_moe": dict(
+        build=lambda max_len: MoELM('st_moe', max_len), repo="(new) lucidrains/st-moe-pytorch", category="MoE", model="ST_MoE",
+        upstream=LUCID.format("st-moe-pytorch"), probe_max=8192, phase=12, role="standardisation",
+        unified=["8 experts, top-2 gating, in a 6-layer causal decoder written here; balance loss not added"]),
+    "peer": dict(
+        build=lambda max_len: MoELM('peer', max_len), repo="(new) lucidrains/PEER-pytorch", category="MoE", model="PEER",
+        upstream=LUCID.format("PEER-pytorch"), probe_max=8192, phase=12, role="standardisation",
+        unified=["4096 tiny experts (64x64 product keys), 16 per head, 4 heads, in a causal decoder written here"]),
+    "moe": dict(
+        build=lambda max_len: MoELM('moe', max_len), repo="(new) lucidrains/mixture-of-experts", category="MoE", model="SparselyGatedMoE",
+        upstream=LUCID.format("mixture-of-experts"), probe_max=8192, phase=12, role="standardisation",
+        unified=["8 experts, hidden 4x, in a causal decoder written here; aux loss not added"]),
 }
 
 
